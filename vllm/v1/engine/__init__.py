@@ -360,6 +360,7 @@ class EngineCoreOutput(
     watermarking: bool | None = None
 
     aux_objects: list[tuple[str, int, int]] | None = None
+    text_injection: str | None = None
 
     @property
     def finished(self) -> bool:

@@ -1311,6 +1311,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.speculator.on_requests_finished(finished_req_ids)
         preempted_req_ids = scheduler_output.preempted_req_ids
         if preempted_req_ids:
+            if (model_state := getattr(self, "model_state", None)) is not None:
+                for req_id in sorted(preempted_req_ids - finished_req_ids):
+                    model_state.on_request_preempted(req_id)
             finished_req_ids = finished_req_ids.union(preempted_req_ids)
         # Sorted so every TP rank frees request slots in the same order.
         # Features like batch-sharded sampling derive rank request ownership
@@ -2465,6 +2468,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,
+        )
+        model_runner_output.text_injections = self.model_state.collect_text_injections(
+            input_batch
         )
 
         if self.speculator is not None:

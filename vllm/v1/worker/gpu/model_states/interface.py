@@ -134,6 +134,9 @@ class ModelState(ABC):
     def remove_request(self, req_id: str) -> None:
         return None
 
+    def on_request_preempted(self, req_id: str) -> None:
+        return None
+
     def apply_staged_writes(self) -> None:
         return None
 
@@ -182,6 +185,9 @@ class ModelState(ABC):
         num_sampled: torch.Tensor,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
+        return None
+
+    def collect_text_injections(self, input_batch: InputBatch) -> dict[str, str] | None:
         return None
 
     @abstractmethod

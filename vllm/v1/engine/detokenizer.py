@@ -89,6 +89,9 @@ class IncrementalDetokenizer:
         self.token_ids.extend(new_token_ids)
         return None
 
+    def append_text(self, text: str) -> None:
+        return None
+
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         return ""
 
@@ -203,6 +206,9 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
     @abstractmethod
     def decode_next(self, next_token_id: int) -> str:
         raise NotImplementedError
+
+    def append_text(self, text: str) -> None:
+        self.output_text += text
 
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         """If delta is True, only new text since the last call to

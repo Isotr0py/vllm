@@ -857,6 +857,8 @@ class OutputProcessor:
                 if new_token_ids and weight_version is not None:
                     req_state.track_weight_version(weight_version)
                 # 2) Detokenize the token ids into text and perform stop checks.
+                if engine_core_output.text_injection:
+                    req_state.detokenizer.append_text(engine_core_output.text_injection)
                 num_prev_tokens = req_state.detokenizer.num_output_tokens()
                 stop_string = req_state.detokenizer.update(
                     new_token_ids, finish_reason == FinishReason.STOP

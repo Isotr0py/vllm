@@ -2649,6 +2649,7 @@ class Scheduler(SchedulerInterface):
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        text_injections = model_runner_output.text_injections
         if self.aux_output_connector is not None:
             self.aux_output_connector.objects_dropped(
                 model_runner_output.aux_dropped_objects
@@ -2962,6 +2963,9 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
+                        text_injection=(
+                            text_injections.get(req_id) if text_injections else None
+                        ),
                     )
                 )
             else:
