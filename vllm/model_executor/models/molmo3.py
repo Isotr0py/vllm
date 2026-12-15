@@ -84,6 +84,12 @@ from .molmo2 import (
     get_patches_grid_size,
     select_tiling,
 )
+from .molmo3_grounding import (
+    GROUNDING_WEIGHT_PREFIXES,
+    GroundingMediaFeatures,
+    Molmo3GroundingHead,
+    Molmo3ModelState,
+)
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -93,22 +99,6 @@ from .utils import (
 
 logger = init_logger(__name__)
 
-# Unused pointing/segmentation grounding head weights in Molmo3 checkpoints.
-_GROUNDING_WEIGHT_PREFIXES = (
-    "model.x_norm.",
-    "model.subpatch_hidden.",
-    "model.subpatch_conv.",
-    "model.mask_affinity.",
-    "model.patch_k.",
-    "model.patch_q.",
-    "model.subpatch_loc_k.",
-    "model.subpatch_q.",
-    "model.loc_q.",
-    "model.mask_q.",
-    "model.build_subpatch_embeddings.",
-    "model.build_location_embeddings.",
-)
-
 
 class Molmo3ImageInputs(TensorSchema):
     pixel_values: Annotated[torch.Tensor, TensorShape("nc", "np", "cps")]
@@ -116,6 +106,7 @@ class Molmo3ImageInputs(TensorSchema):
     patch_pos_ids: Annotated[torch.Tensor, TensorShape("nc", "np", 3)]
     image_grids: Annotated[torch.Tensor, TensorShape("ni", 4)]
     num_crops: Annotated[torch.Tensor, TensorShape("ni")]
+    original_sizes: Annotated[torch.Tensor | None, TensorShape("ni", 2)] = None
 
 
 class Molmo3VideoInputs(TensorSchema):
@@ -124,6 +115,7 @@ class Molmo3VideoInputs(TensorSchema):
     patch_pos_ids: Annotated[torch.Tensor, TensorShape("nc", "np", 3)]
     num_pooled_patches: Annotated[torch.Tensor, TensorShape("nv")]
     num_crops: Annotated[torch.Tensor, TensorShape("nv")]
+    original_sizes: Annotated[torch.Tensor | None, TensorShape("nv", 2)] = None
 
 
 class Molmo3PoolingAttention(nn.Module):
@@ -262,7 +254,9 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         images: torch.Tensor,
         token_pooling: torch.Tensor,
         patch_pos_ids: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        return_grounding_features: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ref = self.image_vit.patch_embedding.weight
         hidden_states = self.image_vit(images.to(device=ref.device, dtype=ref.dtype))
         feats = torch.cat([hidden_states[i] for i in self.vit_layers], dim=-1)
@@ -287,9 +281,11 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
             -1, pool_size, feats.shape[-1]
         )
         # Bias added after masking so it enters the mean of padded slots.
-        to_pool = to_pool * valid.unsqueeze(-1).to(
+        to_pool = to_pool * valid.unsqueeze(-1).to(to_pool.dtype)
+        vit_pre_pos = to_pool if return_grounding_features else None
+        to_pool = to_pool + self.positional_embeddings[None, :pool_size].to(
             to_pool.dtype
-        ) + self.positional_embeddings[None, :pool_size].to(to_pool.dtype)
+        )
         denom = valid.sum(-1, dtype=torch.float32).clamp_min(1)
         query = to_pool.sum(-2, keepdim=True) / denom[:, None, None].to(to_pool.dtype)
         pooled = self.image_pooling_2d(
@@ -302,7 +298,11 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         projected = self.image_projector(pooled).reshape(
             -1, self.adapter_config.text_hidden_size
         )
-        return projected[valid.any(-1)]
+        keep = valid.any(-1)
+        projected = projected[keep]
+        if vit_pre_pos is not None:
+            return projected, vit_pre_pos[keep], feats.unsqueeze(0)
+        return projected
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return AutoWeightsLoader(self).load_weights(
@@ -551,6 +551,10 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
             self._check_image_preprocessing_budget(images, hf_processor, hf_kwargs)
             images = exif_transpose(images)
             assert isinstance(images, Sequence)
+            items = ImageProcessorItems(images)
+            image_original_sizes = torch.tensor(
+                [items.get_image_size(i) for i in range(len(images))]
+            )
             io = self.info.ctx.call_hf_processor(
                 hf_processor,
                 dict(text=IMAGE_PROMPT * len(images), images=list(images)),
@@ -562,11 +566,12 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
                 image_patch_pos_ids=io["image_position_ids"].long(),
                 image_num_crops=io["image_num_crops"].long(),
                 image_grids=io["image_grids"].long(),
+                image_original_sizes=image_original_sizes,
             )
 
         if videos := hf_data.pop("videos", None):
             assert isinstance(videos, Sequence)
-            v_rows, ts_list = [], []
+            v_rows, ts_list, v_sizes = [], [], []
             for video_array, metadata in videos:
                 vkw = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
                 vkw.setdefault(
@@ -591,6 +596,13 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
                     if om.frames_indices is not None and om.fps
                     else [float(i) for i in range(int(n_crops[0]))]
                 )
+                w = getattr(om, "width", None) or metadata.get("width")
+                h = getattr(om, "height", None) or metadata.get("height")
+                if not (w and h):
+                    s = np.asarray(video_array).shape
+                    i = -3 if len(s) >= 3 and s[-1] in (1, 3, 4) else -2
+                    h, w = (s[i], s[i + 1]) if len(s) >= 2 else (0, 0)
+                v_sizes.append((int(w), int(h)))
                 ts_list.append(torch.tensor(ts, dtype=torch.float32))
                 v_rows.append(
                     (
@@ -610,6 +622,7 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
             )
             out.update(
                 {k: torch.cat(vs) for k, vs in zip(v_keys, zip(*v_rows))},
+                video_original_sizes=torch.tensor(v_sizes, dtype=torch.long),
                 video_timestamps=ts_list,
             )
 
@@ -635,11 +648,13 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
             image_patch_pos_ids=flat("image", img_crops),
             image_num_crops=batched("image", keep_on_cpu=True),
             image_grids=batched("image", keep_on_cpu=True),
+            image_original_sizes=batched("image", keep_on_cpu=True),
             pixel_values_videos=flat("video", vid_crops),
             video_token_pooling=flat("video", vid_pooled),
             video_patch_pos_ids=flat("video", vid_crops),
             video_num_crops=batched("video", keep_on_cpu=True),
             video_num_pooled_patches=batched("video", keep_on_cpu=True),
+            video_original_sizes=batched("video", keep_on_cpu=True),
             video_timestamps=batched("video", keep_on_cpu=True),
         )
 
@@ -721,6 +736,8 @@ def _split_ff_proj(
 class Molmo3ForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsQuant
 ):
+    requires_raw_input_tokens = True
+
     hf_to_vllm_mapper = WeightsMapper(
         weights_transforms=[_merge_wte_embeddings, _split_ff_proj],
         orig_to_new_prefix={
@@ -731,7 +748,10 @@ class Molmo3ForConditionalGeneration(
             "model.transformer.ln_f.": "language_model.model.norm.",
             "model.transformer.wte.": "language_model.model.embed_tokens.",
             "lm_head.": "language_model.lm_head.",
-            **dict.fromkeys(_GROUNDING_WEIGHT_PREFIXES, None),
+            **{
+                p: f"grounding.{p.removeprefix('model.')}"
+                for p in GROUNDING_WEIGHT_PREFIXES
+            },
         },
         orig_to_new_substr={
             "image_pooling_2d.wq": "image_pooling_2d.q_proj",
@@ -757,6 +777,10 @@ class Molmo3ForConditionalGeneration(
         "gate_up_proj": ["gate_proj", "up_proj"],
         **Molmo3VisionBackbone.packed_modules_mapping,
     }
+
+    @classmethod
+    def get_model_state_cls(cls) -> type[Molmo3ModelState]:
+        return Molmo3ModelState
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -802,20 +826,30 @@ class Molmo3ForConditionalGeneration(
                 architectures=["Qwen3ForCausalLM"],
             )
 
+        self.language_model.set_aux_hidden_state_layers(
+            (config.text_config.num_hidden_layers,)
+        )
+        self.grounding = Molmo3GroundingHead(config)
+        self.pre_norm_hidden_states: torch.Tensor | None = None
+        self._grounding_media_buf: list[GroundingMediaFeatures] | None = None
+
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
         embeds: list[torch.Tensor] = []
+        with_grounding = self._grounding_media_buf is not None
         for key in kwargs:
             if key == "pixel_values" and (pv := kwargs.get(key)) is not None:
+                is_video = False
                 inp: Any = Molmo3ImageInputs(
                     pixel_values=pv,
                     token_pooling=kwargs.get("image_token_pooling"),
                     patch_pos_ids=kwargs.get("image_patch_pos_ids"),
                     image_grids=kwargs.get("image_grids"),
                     num_crops=kwargs.get("image_num_crops"),
+                    original_sizes=kwargs.get("image_original_sizes"),
                 )
                 g = inp["image_grids"]
                 n_pooled, pv_t = (
@@ -823,22 +857,37 @@ class Molmo3ForConditionalGeneration(
                     inp["pixel_values"],
                 )
             elif key == "pixel_values_videos" and (pv := kwargs.get(key)) is not None:
+                is_video = True
                 inp = Molmo3VideoInputs(
                     pixel_values_videos=pv,
                     token_pooling=kwargs.get("video_token_pooling"),
                     patch_pos_ids=kwargs.get("video_patch_pos_ids"),
                     num_pooled_patches=kwargs.get("video_num_pooled_patches"),
                     num_crops=kwargs.get("video_num_crops"),
+                    original_sizes=kwargs.get("video_original_sizes"),
                 )
                 n_pooled, pv_t = inp["num_pooled_patches"], inp["pixel_values_videos"]
             else:
                 continue
+
             n_patches = inp["num_crops"] * pv_t.shape[1]
             offsets = (n_patches.cumsum(0) - n_patches).repeat_interleave(n_pooled)
-            tp = inp["token_pooling"]
-            tp = torch.where(tp >= 0, tp + offsets[:, None].to(tp.device), tp)
-            feats = self.vision_backbone(pv_t, tp, inp["patch_pos_ids"])
-            embeds.extend(feats.split(n_pooled.tolist(), dim=0))
+            raw_tp = inp["token_pooling"]
+            tp = torch.where(
+                raw_tp >= 0, raw_tp + offsets[:, None].to(raw_tp.device), raw_tp
+            )
+            out = self.vision_backbone(
+                pv_t, tp, inp["patch_pos_ids"], return_grounding_features=with_grounding
+            )
+            if isinstance(out, tuple):
+                assert self._grounding_media_buf is not None
+                v_ts = kwargs.get("video_timestamps") if is_video else None
+                self._grounding_media_buf.extend(
+                    self.grounding.extract_batch(out, inp, n_pooled, v_ts)
+                )
+                out = out[0]
+            embeds.extend(out.split(n_pooled.tolist(), dim=0))
+
         return tuple(embeds) if embeds else None
 
     def embed_input_ids(
@@ -868,9 +917,13 @@ class Molmo3ForConditionalGeneration(
     ) -> torch.Tensor | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
-        return self.language_model(
+        out = self.language_model(
             input_ids, positions, intermediate_tensors, inputs_embeds=inputs_embeds
         )
+        if isinstance(out, tuple):
+            self.pre_norm_hidden_states = out[1][0]
+            return out[0]
+        return out
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)

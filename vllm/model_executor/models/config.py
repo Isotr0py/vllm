@@ -2075,6 +2075,19 @@ class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
         model_config.hf_config.embedding_size = model_config.hf_config.num_labels
 
 
+class Molmo3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        if vllm_config.parallel_config.pipeline_parallel_size != 1:
+            raise NotImplementedError("Molmo3 requires pipeline_parallel_size=1.")
+        if vllm_config.speculative_config is not None:
+            raise NotImplementedError("Molmo3 does not support speculative decoding.")
+        vllm_config.cache_config.enable_prefix_caching = False
+        vllm_config.scheduler_config.async_scheduling = False
+        vllm_config.scheduler_config.disable_chunked_mm_input = True
+        vllm_config.parallel_config.enable_batch_sharded_sampling = False
+
+
 class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2251,6 +2264,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
         MiniMaxM3SparseForConditionalGenerationConfig
     ),
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
+    "Molmo3ForConditionalGeneration": Molmo3ForConditionalGenerationConfig,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
