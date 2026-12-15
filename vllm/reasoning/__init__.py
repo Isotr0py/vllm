@@ -144,6 +144,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "mistral_reasoning_parser",
         "MistralParserReasoningAdapter",
     ),
+    "molmo3": (
+        "molmo3_reasoning_parser",
+        "Molmo3ReasoningParser",
+    ),
     "nemotron_v3": (
         "nemotron_v3_engine_reasoning_parser",
         "NemotronV3ParserReasoningAdapter",
