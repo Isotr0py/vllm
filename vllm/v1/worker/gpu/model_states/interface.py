@@ -94,20 +94,20 @@ class ModelState(ABC):
             self.encoder_cache = encoder_cache
             observability_config = vllm_config.observability_config
             max_encoder_input_size: int | None = None
+            encoder_dp_size = 1
             get_encoder_input_size = None
-            if (mm_config := self.model_config.multimodal_config) is not None and (
-                max_encoder_input_size := mm_config.mm_encoder_max_input_size
-            ) is not None:
+            if (mm_config := self.model_config.multimodal_config) is not None:
                 if (
                     mm_config.mm_encoder_tp_mode == "data"
                     and supports_multimodal_encoder_tp_data(model)
                 ):
-                    max_encoder_input_size *= (
-                        vllm_config.parallel_config.tensor_parallel_size
-                    )
-                get_encoder_input_size = MULTIMODAL_REGISTRY.get_processing_info(
-                    self.model_config
-                ).get_encoder_input_size
+                    encoder_dp_size = vllm_config.parallel_config.tensor_parallel_size
+                if (
+                    max_encoder_input_size := mm_config.mm_encoder_max_input_size
+                ) is not None:
+                    get_encoder_input_size = MULTIMODAL_REGISTRY.get_processing_info(
+                        self.model_config
+                    ).get_encoder_input_size
             self.encoder_runner = EncoderRunner(
                 model=self.model,
                 max_num_tokens=self.max_num_tokens,
@@ -122,6 +122,7 @@ class ModelState(ABC):
                 ),
                 max_encoder_input_size=max_encoder_input_size,
                 get_encoder_input_size=get_encoder_input_size,
+                encoder_dp_size=encoder_dp_size,
             )
 
     @property

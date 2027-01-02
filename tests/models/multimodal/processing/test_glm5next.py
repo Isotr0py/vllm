@@ -251,3 +251,23 @@ def test_video_encoder_cache_covers_temporal_padding(
 
     assert num_tokens == expected_tokens
     assert num_tokens <= budget
+
+
+def test_get_dummy_seq_len_only_clamps_when_chunking_enabled():
+    """Unchunked profiling preserves max_model_len when mm_encoder_max_input_size
+    is unset or video pruning disables chunking."""
+    unchunked = _glm5next_info()
+    assert unchunked.get_dummy_seq_len(131_072, 4096) == 131_072
+
+    chunked = _glm5next_info(model_config_kwargs={"mm_encoder_max_input_size": 16_384})
+    assert chunked.get_dummy_seq_len(131_072, 4096) == 4096
+    assert chunked.get_dummy_seq_len(2048, 4096) == 2048
+    assert chunked.get_dummy_seq_len(131_072, None) == 131_072
+
+    pruned = _glm5next_info(
+        model_config_kwargs={
+            "mm_encoder_max_input_size": 16_384,
+            "video_pruning_rate": 0.5,
+        }
+    )
+    assert pruned.get_dummy_seq_len(131_072, 4096) == 131_072

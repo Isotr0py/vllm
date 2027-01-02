@@ -4,9 +4,8 @@
 import bisect
 import mimetypes
 from collections import defaultdict
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import replace
-from functools import partial
 from itertools import groupby
 from typing import TYPE_CHECKING, Any
 
@@ -290,9 +289,6 @@ def group_and_batch_mm_items(
     *,
     device: torch.types.Device = None,
     pin_memory: bool = False,
-    max_size_per_batch: int | None = None,
-    get_item_size: Callable[[MultiModalKwargsItem], int | None] | None = None,
-    max_items_per_batch: int | None = None,
 ) -> Generator[tuple[int, BatchedTensorInputs]]:
     """Group consecutive items (possibly from different requests) into batches.
 
@@ -305,10 +301,6 @@ def group_and_batch_mm_items(
         items: List of `MultiModalKwargsItem`.
         device: The device to place the grouped tensors on.
         pin_memory: Whether to pin memory for faster host-to-device transfer.
-        max_size_per_batch: Optional max sum of item sizes per batch.
-        get_item_size: Optional callable returning an item's encoder input size,
-            or `None` to skip size-based splitting for that item.
-        max_items_per_batch: Optional max items per batch.
 
     Yields:
         A tuple `(num_items, grouped_kwargs)`, where:
@@ -316,32 +308,10 @@ def group_and_batch_mm_items(
         - `num_items` is the corresponding number of items.
 
     """
-    item_sizes = (
-        [get_item_size(item) for item in items]
-        if max_size_per_batch is not None and get_item_size is not None
-        else None
-    )
-    start_idx = batch_size = 0
+    start_idx = 0
     for end_idx in range(1, len(items) + 1):
-        cur_size = item_sizes[end_idx - 1] if item_sizes is not None else None
-        if cur_size is not None:
-            batch_size += cur_size
-        next_size = (
-            item_sizes[end_idx]
-            if item_sizes is not None and end_idx < len(items)
-            else None
-        )
-        if (
-            end_idx < len(items)
-            and (
-                max_items_per_batch is None or end_idx - start_idx < max_items_per_batch
-            )
-            and (
-                max_size_per_batch is None
-                or next_size is None
-                or batch_size + next_size <= max_size_per_batch
-            )
-            and _can_batch_mm_items(items[end_idx - 1], items[end_idx])
+        if end_idx < len(items) and _can_batch_mm_items(
+            items[end_idx - 1], items[end_idx]
         ):
             continue
 
@@ -352,7 +322,7 @@ def group_and_batch_mm_items(
         )
 
         yield end_idx - start_idx, group_data
-        start_idx, batch_size = end_idx, 0
+        start_idx = end_idx
 
     assert start_idx == len(items)
 
@@ -362,9 +332,6 @@ def group_and_batch_mm_kwargs(
     *,
     device: torch.types.Device = None,
     pin_memory: bool = False,
-    max_size_per_batch: int | None = None,
-    get_item_size: Callable[[str, MultiModalKwargsItem], int | None] | None = None,
-    max_items_per_batch: int | None = None,
 ) -> Generator[tuple[str, int, BatchedTensorInputs], None, None]:
     """Group consecutive items (possibly from different requests) into batches.
 
@@ -380,10 +347,6 @@ def group_and_batch_mm_kwargs(
         mm_kwargs: List of `(modality, item)`.
         device: The device to place the grouped tensors on.
         pin_memory: Whether to pin memory for faster host-to-device transfer.
-        max_size_per_batch: Optional max sum of item sizes per batch.
-        get_item_size: Optional callable returning `(modality, item)` encoder
-            input size, or `None` to skip size-based splitting for that item.
-        max_items_per_batch: Optional max items per batch.
 
     Yields:
         A tuple `(modality, num_items, grouped_kwargs)`, where:
@@ -394,19 +357,80 @@ def group_and_batch_mm_kwargs(
     """
     for modality, group in groupby(mm_kwargs, key=lambda x: x[0]):
         items_lst = [item for _, item in group]
-        modality_size_fn = (
-            partial(get_item_size, modality) if get_item_size is not None else None
-        )
 
         for num_items, mm_kwargs_batch in group_and_batch_mm_items(
             items_lst,
             device=device,
             pin_memory=pin_memory,
-            max_size_per_batch=max_size_per_batch,
-            get_item_size=modality_size_fn,
-            max_items_per_batch=max_items_per_batch,
         ):
             yield modality, num_items, mm_kwargs_batch
+
+
+def get_load_balance_assignment(
+    sizes: list[int],
+    num_gpus: int = 2,
+) -> tuple[list[int], list[int], list[int]]:
+    """Generate load balancing assignment and metadata
+    for distributing data across GPUs.
+    The load is determined by the total image sizes,
+    not the number of images.
+
+    Args:
+        sizes: The size of each image
+        num_gpus: Number of GPUs to balance across
+
+    Returns:
+        shuffle_indices:
+            Indices to reorder data for balanced loading
+        gpu_sample_counts:
+            Number of samples assigned to each GPU
+        grouped_sizes_per_gpu:
+            Total size assigned to each GPU
+
+    Example:
+        ```
+        sizes = [1000, 100, 200, 50]
+        num_gpus = 2
+        ```
+
+    """
+    n_samples = len(sizes)
+
+    # Handle edge cases
+    if n_samples == 0:
+        return [], [0] * num_gpus, [0] * num_gpus
+
+    # Use greedy algorithm - balance by total size, not sample count
+    gpu_assignments = [list[int]() for _ in range(num_gpus)]
+    gpu_loads = [0] * num_gpus  # This tracks total SIZE, not sample count
+
+    # Sort indices by size (largest first for better load balancing)
+    # sizes = [1000, 100, 200, 50]
+    # large_to_small_indices = [0, 2, 1, 3]
+    large_to_small_indices = sorted(
+        range(n_samples), key=lambda i: sizes[i], reverse=True
+    )
+
+    for idx in large_to_small_indices:
+        # Find GPU with minimum current load (by total size)
+        min_gpu = min(range(num_gpus), key=lambda i: gpu_loads[i])
+        gpu_assignments[min_gpu].append(idx)
+        gpu_loads[min_gpu] += sizes[idx]
+
+    # Create shuffle indices and counts
+    shuffle_indices = list[int]()
+    gpu_sample_counts = list[int]()
+    for gpu_id in range(num_gpus):
+        # GPU_0 = [1000] = [0]
+        # GPU_1 = [200, 100, 50] = [2, 1, 3]
+        # shuffle_indices = [0, 2, 1, 3]
+        shuffle_indices.extend(gpu_assignments[gpu_id])
+        # GPU_0 = [1]
+        # GPU_1 = [3]
+        # gpu_sample_counts = [1, 3]
+        gpu_sample_counts.append(len(gpu_assignments[gpu_id]))
+
+    return (shuffle_indices, gpu_sample_counts, gpu_loads)
 
 
 def fetch_audio(

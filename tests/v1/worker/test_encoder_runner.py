@@ -65,6 +65,147 @@ def test_encoder_graph_configuration(enabled, enforce_eager, supported, expected
     assert state.encoder_runner.has_cudagraph() is expected
 
 
+def test_encoder_runner_dp_size_and_per_rank_cudagraph_cap():
+    """Data-parallel encoder keeps per-rank input size and passes dp_size."""
+    config = MagicMock()
+    config.model_config.enforce_eager = True
+    config.model_config.dtype = torch.float32
+    config.model_config.multimodal_config = SimpleNamespace(
+        mm_encoder_max_input_size=8192,
+        mm_encoder_tp_mode="data",
+    )
+    config.model_config.get_inputs_embeds_size.return_value = HIDDEN
+    config.parallel_config.tensor_parallel_size = 2
+    config.scheduler_config.max_num_batched_tokens = 8
+    config.compilation_config.cudagraph_mm_encoder = False
+    model = SimpleNamespace(supports_encoder_tp_data=True)
+    state = _model_state(EncoderCache())
+    with patch(
+        "vllm.v1.worker.gpu.model_states.interface.MULTIMODAL_REGISTRY"
+    ) as registry:
+        ModelState.__init__(state, config, model, state.encoder_cache, state.device)
+        registry.get_processing_info.assert_called_once_with(config.model_config)
+    runner = state.encoder_runner
+    assert runner.max_encoder_input_size == 8192
+    assert runner.encoder_dp_size == 2
+
+    cg_manager = MagicMock()
+    cg_manager.is_captured.return_value = True
+    cg_manager.max_batch_size = 4
+    runner.cudagraph_manager = cg_manager
+    assert runner._get_max_items_per_batch() == 4
+
+
+def _sized_mm_item(size: int, tag: int = 0) -> MultiModalKwargsItem:
+    field = MultiModalBatchedField(keep_on_cpu=True)
+    return MultiModalKwargsItem(
+        {
+            "size": MultiModalFieldElem(torch.tensor(size), field),
+            "tag": MultiModalFieldElem(torch.tensor(tag), field),
+        }
+    )
+
+
+def _item_size(_: str, item: MultiModalKwargsItem) -> int:
+    return int(item["size"].data.item())
+
+
+def test_split_micro_batches_size_and_item_budgets():
+    """Enforce dp_size=1 size/item caps and leave disabled runs unsplit."""
+    items = [
+        (m, _sized_mm_item(s))
+        for m, s in [
+            ("video", 6),
+            ("video", 4),
+            ("video", 15),
+            ("video", 3),
+            ("video", 5),
+            ("image", 4),
+            ("image", 4),
+            ("image", 4),
+        ]
+    ]
+    runner = _make_runner([], [])
+    assert list(runner._split_micro_batches(items)) == [items]
+
+    runner.max_encoder_input_size = 10
+    runner.get_encoder_input_size = lambda *_: None
+    unsplit = list(runner._split_micro_batches(items))
+    assert [(b[0][0], len(b)) for b in unsplit] == [("video", 5), ("image", 3)]
+
+    cg_manager = MagicMock()
+    cg_manager.is_captured.return_value = True
+    cg_manager.max_batch_size = 2
+    runner.cudagraph_manager = cg_manager
+    runner.get_encoder_input_size = _item_size
+    batches = list(runner._split_micro_batches(items))
+    assert [(b[0][0], len(b)) for b in batches] == [
+        ("video", 2),
+        ("video", 1),
+        ("video", 2),
+        ("image", 2),
+        ("image", 1),
+    ]
+
+
+@pytest.mark.parametrize(
+    "sizes,max_items,expected",
+    [
+        # Skewed: [5120, 5120, 5120] puts 10240 on rank 0 -> split [2, 1].
+        ([5120, 5120, 5120], None, [2, 1]),
+        # Balanced: [4096] * 4 puts 8192 on each rank -> single batch [4].
+        ([4096, 4096, 4096, 4096], None, [4]),
+        # Oversized solo item emits without stalling -> [1, 2].
+        ([10000, 4096, 4096], None, [1, 2]),
+        # Per-rank item cap skew: 3 small items land on rank 1 -> split [3, 1].
+        ([8000, 1000, 1000, 1000], 2, [3, 1]),
+    ],
+)
+def test_split_micro_batches_dp_per_rank_load_balance(sizes, max_items, expected):
+    """DP encoder micro-batching enforces per-rank size and item caps."""
+    runner = _make_runner([], [])
+    runner.max_encoder_input_size = 8192
+    runner.get_encoder_input_size = _item_size
+    runner.encoder_dp_size = 2
+    if max_items is not None:
+        cg_manager = MagicMock()
+        cg_manager.is_captured.return_value = True
+        cg_manager.max_batch_size = max_items
+        runner.cudagraph_manager = cg_manager
+
+    items = [("image", _sized_mm_item(s)) for s in sizes]
+    batches = list(runner._split_micro_batches(items))
+    assert [len(b) for b in batches] == expected
+
+
+def test_execute_mm_encoder_micro_batches_preserves_order():
+    """Micro-batching in execute_mm_encoder splits per modality and restores order."""
+    items = [
+        ("video", _sized_mm_item(5120, tag=0)),
+        ("image", _sized_mm_item(4096, tag=1)),
+        ("video", _sized_mm_item(5120, tag=2)),
+        ("video", _sized_mm_item(5120, tag=3)),
+        ("image", _sized_mm_item(4096, tag=4)),
+    ]
+    call_tags: list[list[int]] = []
+
+    def embed_multimodal(**kwargs):
+        tags = kwargs["tag"].tolist()
+        call_tags.append(tags)
+        return [torch.full((1, HIDDEN), float(t)) for t in tags]
+
+    runner = _make_runner([], [])
+    runner.max_encoder_input_size = 8192
+    runner.get_encoder_input_size = _item_size
+    runner.encoder_dp_size = 2
+    runner.model = MagicMock()
+    runner.model.embed_multimodal.side_effect = embed_multimodal
+
+    outputs = runner.execute_mm_encoder(items)
+    assert call_tags == [[1, 4], [0, 2], [3]]
+    assert [int(o[0, 0]) for o in outputs] == [0, 1, 2, 3, 4]
+
+
 def test_encoder_graph_unsupported_modality_uses_eager_output():
     """An image graph must not intercept another modality's encoder output."""
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager

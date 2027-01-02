@@ -729,7 +729,12 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         seq_len: int,
         max_encoder_tokens: int | None = None,
     ) -> int:
-        if max_encoder_tokens is not None:
+        mm_config = self.ctx.get_mm_config()
+        if (
+            max_encoder_tokens is not None
+            and mm_config.mm_encoder_max_input_size is not None
+            and not mm_config.is_multimodal_pruning_enabled()
+        ):
             return min(seq_len, max_encoder_tokens)
         return seq_len
 

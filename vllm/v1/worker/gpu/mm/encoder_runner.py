@@ -2,19 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
+from itertools import chain, groupby
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsMultiModal, supports_realtime
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import (
+    get_load_balance_assignment,
     get_mm_features_in_window,
     group_and_batch_mm_kwargs,
     set_mm_embedding_modality,
@@ -50,6 +51,7 @@ class EncoderRunner:
         get_encoder_input_size: (
             Callable[[str, MultiModalKwargsItem], int | None] | None
         ) = None,
+        encoder_dp_size: int = 1,
     ):
         self.model = model
         self.max_num_tokens = max_num_tokens
@@ -62,6 +64,7 @@ class EncoderRunner:
         self.enable_timing = enable_timing
         self.max_encoder_input_size = max_encoder_input_size
         self.get_encoder_input_size = get_encoder_input_size
+        self.encoder_dp_size = encoder_dp_size
         self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
         self._timing_lock = threading.Lock()
 
@@ -197,8 +200,36 @@ class EncoderRunner:
             or not cg_manager.is_captured()
         ):
             return None
-        tp_size = get_tensor_model_parallel_world_size() if cg_manager.use_dp else 1
-        return cg_manager.max_batch_size * tp_size
+        return cg_manager.max_batch_size
+
+    def _split_micro_batches(
+        self, mm_kwargs: list[tuple[str, MultiModalKwargsItem]]
+    ) -> Iterator[list[tuple[str, MultiModalKwargsItem]]]:
+        max_size = self.max_encoder_input_size
+        if max_size is None or self.get_encoder_input_size is None:
+            yield mm_kwargs
+            return
+
+        max_items = self._get_max_items_per_batch()
+        dp_size = self.encoder_dp_size
+        for modality, group in groupby(mm_kwargs, key=lambda x: x[0]):
+            batch: list[tuple[str, MultiModalKwargsItem]] = []
+            sizes: list[int] = []
+            for item in group:
+                size = self.get_encoder_input_size(modality, item[1])
+                if size is not None and batch:
+                    _, counts, loads = get_load_balance_assignment(
+                        [*sizes, size], dp_size
+                    )
+                    if max(loads) > max_size or (
+                        max_items is not None and max(counts) > max_items
+                    ):
+                        yield batch
+                        batch, sizes = [], []
+                batch.append(item)
+                if size is not None:
+                    sizes.append(size)
+            yield batch
 
     @torch.inference_mode()
     def execute_mm_encoder(
@@ -208,14 +239,15 @@ class EncoderRunner:
         # batches as possible. The returned outputs are restored to input order.
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
         encoder_outputs: list[torch.Tensor] = []
-        for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            [mm_kwargs[i] for i in order],
-            device=self.device,
-            pin_memory=PIN_MEMORY,
-            max_size_per_batch=self.max_encoder_input_size,
-            get_item_size=self.get_encoder_input_size,
-            max_items_per_batch=self._get_max_items_per_batch(),
-        ):
+        batches = chain.from_iterable(
+            group_and_batch_mm_kwargs(
+                micro_batch,
+                device=self.device,
+                pin_memory=PIN_MEMORY,
+            )
+            for micro_batch in self._split_micro_batches([mm_kwargs[i] for i in order])
+        )
+        for modality, num_items, mm_kwargs_batch in batches:
             cg_manager = self.cudagraph_manager
             cudagraph_output = (
                 cg_manager.execute(mm_kwargs_batch)
